@@ -30,6 +30,7 @@ struct fd_table *fdtable_fork_clone(const struct fd_table *parent, struct remote
     (void)epoll_table_add(&t->ep, parent->ep.v[i].epfd_local);
     struct epoll_state *dst = epoll_table_find(&t->ep, parent->ep.v[i].epfd_local);
     const struct epoll_state *src = &parent->ep.v[i];
+    if (dst && src) dst->has_local = src->has_local;
     if (dst && src && src->n) {
       dst->w = (struct epoll_watch *)malloc(src->n * sizeof(*dst->w));
       if (!dst->w) die("malloc");

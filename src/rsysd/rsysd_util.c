@@ -35,6 +35,17 @@ const char *type_name(uint16_t type) {
     case RSYS_REQ_MKDIRAT: return "mkdirat";
     case RSYS_REQ_RENAMEAT2: return "renameat2";
     case RSYS_REQ_UTIMENSAT: return "utimensat";
+    case RSYS_REQ_FTRUNCATE: return "ftruncate";
+    case RSYS_REQ_FSYNC: return "fsync";
+    case RSYS_REQ_FDATASYNC: return "fdatasync";
+    case RSYS_REQ_FCHMOD: return "fchmod";
+    case RSYS_REQ_FCHOWN: return "fchown";
+    case RSYS_REQ_SYMLINKAT: return "symlinkat";
+    case RSYS_REQ_LINKAT: return "linkat";
+    case RSYS_REQ_FCHMODAT: return "fchmodat";
+    case RSYS_REQ_FCHOWNAT: return "fchownat";
+    case RSYS_REQ_TRUNCATE: return "truncate";
+    case RSYS_REQ_FACCESSAT: return "faccessat";
     case RSYS_REQ_SOCKET: return "socket";
     case RSYS_REQ_SOCKETPAIR: return "socketpair";
     case RSYS_REQ_BIND: return "bind";
@@ -62,6 +73,7 @@ const char *type_name(uint16_t type) {
     case RSYS_REQ_SETDOMAINNAME: return "setdomainname";
     case RSYS_REQ_GETENV: return "getenv";
     case RSYS_REQ_GETIDS: return "getids";
+    case RSYS_REQ_GETCWD: return "getcwd";
     case RSYS_REQ_CHDIR: return "chdir";
     case RSYS_REQ_FCHDIR: return "fchdir";
     default: return "unknown";

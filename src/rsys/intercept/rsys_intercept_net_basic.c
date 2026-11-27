@@ -189,6 +189,44 @@ int rsys_intercept_net_basic(struct rsys_intercept_ctx *ctx, long nr) {
       }
     }
 
+    // Port forwarding: if bind targets a configured remote port, run bind locally
+    // on the (possibly different) local port instead. The socket created by
+    // socket(2) is a real local socket, so we simply drop the remote mapping and
+    // let the kernel bind it locally; getsockname is rewritten back to the
+    // remote port on exit for transparency.
+    if (addr && addrlen >= 4u && pfw_cfg && pfw_cfg->n > 0) {
+      uint16_t remote_port = 0;
+      if (rsys_sockaddr_get_port_host(addr, addrlen, &remote_port)) {
+        uint16_t local_port = 0;
+        if (remote_port != 0 && portfw_lookup_local(pfw_cfg, remote_port, &local_port)) {
+          vlog("[rsys] bind(fd=%d, port=%u) -> local (portfw to local_port=%u)\n", fd_local, (unsigned)remote_port,
+               (unsigned)local_port);
+          // Drop remote mapping for this socket: it is becoming a local listener.
+          fdmap_remove_all_local_and_close(ctx->fm, ctx->rrefs, sock, fd_local);
+          if (portfw_fd && fd_local >= 0 && (size_t)fd_local < portfw_fd_n) portfw_fd[fd_local] = 0;
+
+          // Rewrite port in sockaddr (don't mutate original memory).
+          if (local_port != remote_port) {
+            if (rsys_rewrite_sockaddr_port(ctx, (uintptr_t *)&regs->rsi, addr, addrlen, local_port) == 0) {
+              regs->rdx = (uint64_t)addrlen;
+              if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+            }
+          }
+
+          pending_clear(pend);
+          pend->active = 1;
+          pend->nr = nr;
+          pend->has_set_rax = 0; // keep local bind return value
+          pend->mark_portfw_on_exit = 1;
+          pend->mark_portfw_fd = fd_local;
+          pend->mark_portfw_local = local_port;
+          pend->mark_portfw_remote = remote_port;
+          free(addr);
+          return 0; // let kernel bind locally
+        }
+      }
+    }
+
     uint32_t req_len = 12 + addrlen;
     uint8_t *req = (uint8_t *)malloc(req_len);
     if (!req) die("malloc");
@@ -259,39 +297,6 @@ int rsys_intercept_net_basic(struct rsys_intercept_ctx *ctx, long nr) {
       if (rsys_read_mem(pid, addr, addr_addr, addrlen) < 0) {
         free(addr);
         return 0;
-      }
-    }
-
-    // Port forwarding: if the bind targets a forwarded remote port, run bind locally instead.
-    if (addr && addrlen >= 4u && pfw_cfg && pfw_cfg->n > 0) {
-      uint16_t remote_port = 0;
-      if (rsys_sockaddr_get_port_host(addr, addrlen, &remote_port)) {
-        uint16_t local_port = 0;
-        if (remote_port != 0 && portfw_lookup_local(pfw_cfg, remote_port, &local_port)) {
-          vlog("[rsys] bind(fd=%d, port=%u) -> local (portfw to local_port=%u)\n", fd_local, (unsigned)remote_port, (unsigned)local_port);
-          // Drop remote mapping for this socket: it is becoming a local listener.
-          fdmap_remove_all_local_and_close(ctx->fm, ctx->rrefs, sock, fd_local);
-          if (portfw_fd && fd_local >= 0 && (size_t)fd_local < portfw_fd_n) portfw_fd[fd_local] = 0;
-
-          // Rewrite port in sockaddr (don't mutate original memory).
-          if (local_port != remote_port) {
-            if (rsys_rewrite_sockaddr_port(ctx, (uintptr_t *)&regs->rsi, addr, addrlen, local_port) == 0) {
-              regs->rdx = (uint64_t)addrlen;
-              if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
-            }
-          }
-
-          pending_clear(pend);
-          pend->active = 1;
-          pend->nr = nr;
-          pend->has_set_rax = 0; // keep local bind return value
-          pend->mark_portfw_on_exit = 1;
-          pend->mark_portfw_fd = fd_local;
-          pend->mark_portfw_local = local_port;
-          pend->mark_portfw_remote = remote_port;
-          free(addr);
-          return 0; // let kernel bind locally
-        }
       }
     }
 
@@ -530,7 +535,7 @@ int rsys_intercept_net_basic(struct rsys_intercept_ctx *ctx, long nr) {
       } else {
         uint32_t out_dlen = rsys_get_u32(data + 0);
         uint32_t out_alen = rsys_get_u32(data + 4);
-        if (8u + out_dlen + out_alen != data_len) {
+        if (8u + out_dlen + out_alen != data_len || (uint64_t)out_dlen > (uint64_t)len) {
           free(data);
           pend->set_rax = -EPROTO;
         } else {

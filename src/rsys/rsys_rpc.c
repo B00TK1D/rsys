@@ -1,6 +1,7 @@
 #include "src/rsys/rsys_internal.h"
 
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -28,19 +29,47 @@ int connect_tcp(const char *host, const char *port_str) {
     fd = -1;
   }
   freeaddrinfo(res);
+
+  if (fd >= 0) {
+    // The protocol is strictly request/response; avoid Nagle-induced latency on
+    // small forwarded syscalls, and enable keepalive so a dead server is noticed.
+    int nd = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+    int ka = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
+  }
   return fd;
 }
 
+// Set when the transport is known to be unusable (peer gone or protocol
+// desynchronised). Once set, the client must stop rather than fall back to
+// running "remote" syscalls against local placeholders.
+int g_conn_dead = 0;
+
 int rsys_call(int sock, uint16_t type, const uint8_t *req, uint32_t req_len, struct rsys_resp *out_resp,
                      uint8_t **out_data, uint32_t *out_data_len) {
-  if (rsys_send_msg(sock, type, req, req_len) < 0) return -1;
+  *out_data = NULL;
+  *out_data_len = 0;
+
+  if (req_len > RSYS_MAX_FRAME) {
+    errno = EMSGSIZE;
+    return -1;
+  }
+  if (rsys_send_msg(sock, type, req, req_len) < 0) {
+    g_conn_dead = 1;
+    return -1;
+  }
 
   struct rsys_hdr h;
-  if (rsys_recv_hdr(sock, &h) < 0) return -1;
+  if (rsys_recv_hdr(sock, &h) < 0) {
+    g_conn_dead = 1;
+    return -1;
+  }
   uint16_t rtype = rsys_hdr_type(&h);
   uint32_t rlen = rsys_hdr_len(&h);
-  if (rtype != type || rlen < sizeof(struct rsys_resp)) {
+  if (rtype != type || rlen < sizeof(struct rsys_resp) || rlen > RSYS_MAX_FRAME) {
     errno = EPROTO;
+    g_conn_dead = 1;
     return -1;
   }
 
@@ -48,6 +77,7 @@ int rsys_call(int sock, uint16_t type, const uint8_t *req, uint32_t req_len, str
   if (!buf) return -1;
   if (rsys_recv_all(sock, buf, rlen) < 0) {
     free(buf);
+    g_conn_dead = 1;
     return -1;
   }
 
@@ -56,6 +86,7 @@ int rsys_call(int sock, uint16_t type, const uint8_t *req, uint32_t req_len, str
   if (sizeof(struct rsys_resp) + dlen != rlen) {
     free(buf);
     errno = EPROTO;
+    g_conn_dead = 1;
     return -1;
   }
 

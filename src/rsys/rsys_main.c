@@ -265,7 +265,13 @@ int rsys_main(int argc, char **argv) {
 
     if (sig == (SIGTRAP | 0x80)) {
       struct user_regs_struct regs;
-      if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0) die("PTRACE_GETREGS");
+      if (ptrace(PTRACE_GETREGS, pid, 0, &regs) < 0) {
+        if (errno == ESRCH) {
+          proctab_del(&procs, pid, sock, &rr);
+          continue;
+        }
+        die("PTRACE_GETREGS");
+      }
 
       if (!ps->in_syscall) {
         (void)intercept_syscall(pid, &regs, sock, &ps->fdt->map, &rr, &mnts, &ps->cwd_is_local, &ps->cwd_remote_known,
@@ -380,7 +386,7 @@ int rsys_main(int argc, char **argv) {
         }
 
       // Track local fd aliasing for dup'd stdio (even when the dup syscalls were not intercepted).
-      if (g_verbose) {
+      {
         long onr = (long)regs.orig_rax;
         long ret = (long)regs.rax;
         if ((onr == __NR_dup || onr == __NR_dup2 || onr == __NR_dup3) && ret >= 0) {
@@ -443,7 +449,18 @@ int rsys_main(int argc, char **argv) {
       deliver = sig;
     }
 
-    if (ptrace(PTRACE_SYSCALL, pid, 0, (void *)(uintptr_t)deliver) < 0) die("PTRACE_SYSCALL");
+    // Never resume the tracee if the forwarding channel is gone: a "remote"
+    // syscall would otherwise execute locally against placeholder fds.
+    if (g_conn_dead) die("connection to rsysd lost");
+
+    if (ptrace(PTRACE_SYSCALL, pid, 0, (void *)(uintptr_t)deliver) < 0) {
+      // The tracee may have exited between waitpid() and here; that is not fatal.
+      if (errno == ESRCH) {
+        proctab_del(&procs, pid, sock, &rr);
+        continue;
+      }
+      die("PTRACE_SYSCALL");
+    }
   }
 
   close(sock);

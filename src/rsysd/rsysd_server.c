@@ -3,6 +3,7 @@
 
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pwd.h>
 #include <signal.h>
 #include <string.h>
@@ -18,6 +19,11 @@ static void serve_client(int cfd) {
     if (rsys_recv_hdr(cfd, &h) < 0) break;
     uint16_t type = rsys_hdr_type(&h);
     uint32_t len = rsys_hdr_len(&h);
+
+    if (len > RSYS_MAX_FRAME) {
+      if (g_verbose) fprintf(stderr, "[rsysd] dropping oversized frame (len=%u)\n", len);
+      break;
+    }
 
     uint8_t *payload = NULL;
     if (len) {
@@ -57,6 +63,9 @@ int rsysd_main(int argc, char **argv) {
   }
 
   signal(SIGPIPE, SIG_IGN);
+  // Each client is served by a forked worker; auto-reap them so long-running
+  // servers do not accumulate zombies.
+  signal(SIGCHLD, SIG_IGN);
 
   int s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0) die("socket");
@@ -77,9 +86,14 @@ int rsysd_main(int argc, char **argv) {
   for (;;) {
     int cfd = accept(s, NULL, NULL);
     if (cfd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == ECONNABORTED) continue;
       die("accept");
     }
+
+    // The protocol is request/response; disable Nagle so each small forwarded
+    // syscall is not delayed waiting for more data.
+    int nd = 1;
+    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
 
     pid_t pid = fork();
     if (pid < 0) die("fork");

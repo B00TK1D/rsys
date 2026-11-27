@@ -16,7 +16,9 @@ int rsysd_handle_net_msg(int cfd, uint16_t type, const uint8_t *p, uint32_t len)
     uint32_t name_len = rsys_get_u32(p + 16);
     uint32_t ctrl_len = rsys_get_u32(p + 20);
     uint32_t data_len = rsys_get_u32(p + 24);
-    if (require_blob(len, 32, name_len + ctrl_len + data_len) < 0) return -1;
+    if (require_blob(len, 32, name_len) < 0) return -1;
+    if (require_blob(len, 32 + name_len, ctrl_len) < 0) return -1;
+    if (require_blob(len, 32 + name_len + ctrl_len, data_len) < 0) return -1;
 
     const uint8_t *bp = p + 32;
     const void *name = name_len ? (const void *)bp : NULL;

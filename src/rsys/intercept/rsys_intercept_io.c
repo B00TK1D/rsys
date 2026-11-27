@@ -12,6 +12,7 @@
 #include <sys/eventfd.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <linux/close_range.h>
 #include <unistd.h>
 
@@ -147,6 +148,11 @@ int rsys_intercept_io(struct rsys_intercept_ctx *ctx, long nr) {
     int32_t eno = rsys_resp_err_no(&resp);
     int64_t rax = raw_sys_ret(rr, eno);
 
+    // Never write more than the tracee's buffer can hold, even if the server
+    // sends more than asked for.
+    if ((uint64_t)data_len > (uint64_t)count) data_len = (uint32_t)count;
+    if (rax > 0 && (uint64_t)rax > (uint64_t)count) rax = (int64_t)count;
+
     vlog("[rsys] read -> raw_ret=%" PRId64 " errno=%d copy_bytes=%u rax=%" PRId64 "\n", rr, eno, data_len, rax);
 
     regs->orig_rax = __NR_getpid;
@@ -212,6 +218,156 @@ int rsys_intercept_io(struct rsys_intercept_ctx *ctx, long nr) {
     return 1;
   }
 
+  // writev(fd, iov, iovcnt) -> forwarded through the write protocol op.
+  if (nr == __NR_writev) {
+    int fd_local = (int)regs->rdi;
+    uintptr_t iov_addr = (uintptr_t)regs->rsi;
+    int iovcnt = (int)regs->rdx;
+
+    int fd_remote = rsys_map_fd(ctx, fd_local);
+    if (fd_remote < 0) return 0; // local writev
+    if (g_read_only) return rsys_deny_syscall(ctx, nr, EPERM);
+    if (iovcnt < 0) return 0;
+    if (iovcnt > (int)RSYS_MAX_IOV) iovcnt = (int)RSYS_MAX_IOV;
+
+    struct iovec *iov = NULL;
+    uint32_t total = 0;
+    if (iovcnt > 0) {
+      iov = (struct iovec *)malloc((size_t)iovcnt * sizeof(*iov));
+      if (!iov) die("malloc");
+      if (rsys_read_mem(pid, iov, iov_addr, (size_t)iovcnt * sizeof(*iov)) < 0) {
+        free(iov);
+        return rsys_deny_syscall(ctx, nr, EFAULT);
+      }
+      for (int i = 0; i < iovcnt; i++) {
+        uint64_t add = (uint64_t)iov[i].iov_len;
+        if (add > (uint64_t)(RSYS_MAX_BLOB - total)) add = (uint64_t)(RSYS_MAX_BLOB - total);
+        total += (uint32_t)add;
+        if (total == RSYS_MAX_BLOB) break;
+      }
+    }
+
+    uint32_t req_len = 12 + total;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) die("malloc");
+    rsys_put_s64(req + 0, (int64_t)fd_remote);
+    rsys_put_u32(req + 8, total);
+    uint32_t off = 0;
+    for (int i = 0; i < iovcnt && off < total; i++) {
+      uint32_t take = (uint32_t)iov[i].iov_len;
+      if (take > total - off) take = total - off;
+      if (take && rsys_read_mem(pid, req + 12 + off, (uintptr_t)iov[i].iov_base, take) < 0) {
+        free(iov);
+        free(req);
+        return rsys_deny_syscall(ctx, nr, EFAULT);
+      }
+      off += take;
+    }
+    free(iov);
+
+    vlog("[rsys] writev(fd=%d -> remote_fd=%d, iovcnt=%d, total=%u)\n", fd_local, fd_remote, iovcnt, total);
+
+    struct rsys_resp resp;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    if (rsys_call(sock, RSYS_REQ_WRITE, req, req_len, &resp, &data, &data_len) < 0) {
+      free(req);
+      return 0;
+    }
+    free(req);
+    free(data);
+
+    int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+    if (rax > 0 && (uint64_t)rax > (uint64_t)total) rax = (int64_t)total;
+
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+    return 1;
+  }
+
+  // readv(fd, iov, iovcnt) -> forwarded through the read protocol op.
+  if (nr == __NR_readv) {
+    int fd_local = (int)regs->rdi;
+    uintptr_t iov_addr = (uintptr_t)regs->rsi;
+    int iovcnt = (int)regs->rdx;
+
+    int fd_remote = rsys_map_fd(ctx, fd_local);
+    if (fd_remote < 0) return 0; // local readv
+    if (iovcnt < 0) return 0;
+    if (iovcnt > (int)RSYS_MAX_IOV) iovcnt = (int)RSYS_MAX_IOV;
+
+    struct iovec *iov = NULL;
+    uint32_t *lens = NULL;
+    uint32_t total = 0;
+    if (iovcnt > 0) {
+      iov = (struct iovec *)malloc((size_t)iovcnt * sizeof(*iov));
+      lens = (uint32_t *)malloc((size_t)iovcnt * sizeof(*lens));
+      if (!iov || !lens) die("malloc");
+      if (rsys_read_mem(pid, iov, iov_addr, (size_t)iovcnt * sizeof(*iov)) < 0) {
+        free(iov);
+        free(lens);
+        return rsys_deny_syscall(ctx, nr, EFAULT);
+      }
+      for (int i = 0; i < iovcnt; i++) {
+        uint64_t l = (uint64_t)iov[i].iov_len;
+        if (l > (uint64_t)(RSYS_MAX_BLOB - total)) l = (uint64_t)(RSYS_MAX_BLOB - total);
+        lens[i] = (uint32_t)l;
+        total += (uint32_t)l;
+      }
+    }
+
+    uint8_t req[16];
+    rsys_put_s64(req + 0, (int64_t)fd_remote);
+    rsys_put_u64(req + 8, (uint64_t)total);
+
+    struct rsys_resp resp;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    if (rsys_call(sock, RSYS_REQ_READ, req, sizeof(req), &resp, &data, &data_len) < 0) {
+      free(iov);
+      free(lens);
+      return 0;
+    }
+
+    int64_t rr = rsys_resp_raw_ret(&resp);
+    int32_t eno = rsys_resp_err_no(&resp);
+    int64_t rax = raw_sys_ret(rr, eno);
+
+    if ((uint64_t)data_len > (uint64_t)total) data_len = total;
+    if (rax > 0 && (uint64_t)rax > (uint64_t)total) rax = (int64_t)total;
+
+    vlog("[rsys] readv(fd=%d -> remote_fd=%d, iovcnt=%d, total=%u) -> rax=%" PRId64 " bytes=%u\n", fd_local, fd_remote,
+         iovcnt, total, rax, data_len);
+
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+
+    uint32_t off = 0;
+    for (int i = 0; i < iovcnt && off < data_len; i++) {
+      uint32_t take = lens[i];
+      if (take > data_len - off) take = data_len - off;
+      if (take) {
+        uint8_t *bb = (uint8_t *)malloc(take);
+        if (!bb) die("malloc");
+        memcpy(bb, data + off, take);
+        (void)pending_add_out(pend, (uintptr_t)iov[i].iov_base, bb, take);
+      }
+      off += take;
+    }
+    free(data);
+    free(iov);
+    free(lens);
+    return 1;
+  }
+
   // pread64(fd, buf, count, offset)
   if (nr == __NR_pread64) {
     int fd_local = (int)regs->rdi;
@@ -235,6 +391,9 @@ int rsys_intercept_io(struct rsys_intercept_ctx *ctx, long nr) {
     if (rsys_call(sock, RSYS_REQ_PREAD64, req, sizeof(req), &resp, &data, &data_len) < 0) return 0;
 
     int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+
+    if ((uint64_t)data_len > (uint64_t)count) data_len = (uint32_t)count;
+    if (rax > 0 && (uint64_t)rax > (uint64_t)count) rax = (int64_t)count;
 
     vlog("[rsys] pread64 -> rax=%" PRId64 " copy_bytes=%u\n", rax, data_len);
 
@@ -330,6 +489,58 @@ int rsys_intercept_io(struct rsys_intercept_ctx *ctx, long nr) {
     regs->orig_rax = __NR_getpid;
     if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
 
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+    return 1;
+  }
+
+  // fd-based ops that must run on the remote descriptor rather than the local
+  // placeholder: ftruncate, fsync, fdatasync, fchmod, fchown.
+  if (nr == __NR_ftruncate || nr == __NR_fsync || nr == __NR_fdatasync || nr == __NR_fchmod || nr == __NR_fchown) {
+    int fd_local = (int)regs->rdi;
+    int fd_remote = rsys_map_fd(ctx, fd_local);
+    if (fd_remote < 0) return 0; // local fd
+
+    if (g_read_only && (nr == __NR_ftruncate || nr == __NR_fchmod || nr == __NR_fchown)) {
+      return rsys_deny_syscall(ctx, nr, EPERM);
+    }
+
+    uint8_t req[24];
+    uint32_t req_len = 8;
+    uint16_t mtype;
+    rsys_put_s64(req + 0, (int64_t)fd_remote);
+    if (nr == __NR_ftruncate) {
+      rsys_put_s64(req + 8, (int64_t)regs->rsi);
+      req_len = 16;
+      mtype = RSYS_REQ_FTRUNCATE;
+    } else if (nr == __NR_fsync) {
+      mtype = RSYS_REQ_FSYNC;
+    } else if (nr == __NR_fdatasync) {
+      mtype = RSYS_REQ_FDATASYNC;
+    } else if (nr == __NR_fchmod) {
+      rsys_put_s64(req + 8, (int64_t)regs->rsi);
+      req_len = 16;
+      mtype = RSYS_REQ_FCHMOD;
+    } else {
+      rsys_put_s64(req + 8, (int64_t)regs->rsi);
+      rsys_put_s64(req + 16, (int64_t)regs->rdx);
+      req_len = 24;
+      mtype = RSYS_REQ_FCHOWN;
+    }
+
+    struct rsys_resp resp;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    if (rsys_call(sock, mtype, req, req_len, &resp, &data, &data_len) < 0) return 0;
+    free(data);
+
+    int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+    vlog("[rsys] fd-op nr=%ld fd=%d -> remote_fd=%d -> rax=%" PRId64 "\n", nr, fd_local, fd_remote, rax);
+
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
     pending_clear(pend);
     pend->active = 1;
     pend->nr = nr;

@@ -19,7 +19,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 24);
     if (require_blob(len, 28, path_len) < 0) return -1;
     const char *path = (const char *)(p + 28);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -155,7 +155,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 16);
     if (require_blob(len, 20, path_len) < 0) return -1;
     const char *path = (const char *)(p + 20);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -208,7 +208,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 20);
     if (require_blob(len, 24, path_len) < 0) return -1;
     const char *path = (const char *)(p + 24);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -268,7 +268,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 4);
     if (require_blob(len, 8, path_len) < 0) return -1;
     const char *path = (const char *)(p + 8);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -287,7 +287,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 12);
     if (require_blob(len, 16, path_len) < 0) return -1;
     const char *path = (const char *)(p + 16);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -324,7 +324,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 16);
     if (require_blob(len, 20, path_len) < 0) return -1;
     const char *path = (const char *)(p + 20);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -343,7 +343,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     uint32_t path_len = rsys_get_u32(p + 16);
     if (require_blob(len, 20, path_len) < 0) return -1;
     const char *path = (const char *)(p + 20);
-    if (path[path_len - 1] != '\0') {
+    if (path_len == 0 || path[path_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -367,7 +367,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     if (require_blob(len, 32 + old_len, new_len) < 0) return -1;
     const char *oldp = (const char *)(p + 32);
     const char *newp = (const char *)(p + 32 + old_len);
-    if (oldp[old_len - 1] != '\0' || newp[new_len - 1] != '\0') {
+    if (old_len == 0 || new_len == 0 || oldp[old_len - 1] != '\0' || newp[new_len - 1] != '\0') {
       errno = EPROTO;
       return -1;
     }
@@ -394,7 +394,7 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     if (path_len != 0) {
       if (require_blob(len, 24, path_len) < 0) return -1;
       path = (const char *)(p + 24);
-      if (path[path_len - 1] != '\0') {
+      if (path_len == 0 || path[path_len - 1] != '\0') {
         errno = EPROTO;
         return -1;
       }
@@ -420,6 +420,134 @@ int rsysd_handle_fs(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     int64_t r = do_syscall_ret(__NR_utimensat, (long)dirfd, (long)path, (long)tsp, (long)flags, 0, 0, &err);
     vlog("[rsysd] utimensat(%ld, %s, times=%s, flags=0x%lx) -> %" PRId64 " errno=%d\n", (long)dirfd, path ? path : "NULL",
          has_times ? "set" : "NULL", (long)flags, r, err);
+    rsys_resp_set(&resp, r, err, 0);
+    return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
+  }
+
+  if (type == RSYS_REQ_FTRUNCATE || type == RSYS_REQ_FSYNC || type == RSYS_REQ_FDATASYNC || type == RSYS_REQ_FCHMOD ||
+      type == RSYS_REQ_FCHOWN) {
+    if (require_len(len, 8) < 0) return -1;
+    int64_t fd = rsys_get_s64(p + 0);
+    int err;
+    int64_t r;
+    if (type == RSYS_REQ_FTRUNCATE) {
+      if (require_len(len, 16) < 0) return -1;
+      int64_t length = rsys_get_s64(p + 8);
+      r = do_syscall_ret(__NR_ftruncate, (long)fd, (long)length, 0, 0, 0, 0, &err);
+    } else if (type == RSYS_REQ_FSYNC) {
+      r = do_syscall_ret(__NR_fsync, (long)fd, 0, 0, 0, 0, 0, &err);
+    } else if (type == RSYS_REQ_FDATASYNC) {
+      r = do_syscall_ret(__NR_fdatasync, (long)fd, 0, 0, 0, 0, 0, &err);
+    } else if (type == RSYS_REQ_FCHMOD) {
+      if (require_len(len, 16) < 0) return -1;
+      int64_t mode = rsys_get_s64(p + 8);
+      r = do_syscall_ret(__NR_fchmod, (long)fd, (long)mode, 0, 0, 0, 0, &err);
+    } else {
+      if (require_len(len, 24) < 0) return -1;
+      int64_t owner = rsys_get_s64(p + 8);
+      int64_t group = rsys_get_s64(p + 16);
+      r = do_syscall_ret(__NR_fchown, (long)fd, (long)owner, (long)group, 0, 0, 0, &err);
+    }
+    vlog("[rsysd] fd-op type=%u fd=%ld -> %" PRId64 " errno=%d\n", type, (long)fd, r, err);
+    rsys_resp_set(&resp, r, err, 0);
+    return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
+  }
+
+  if (type == RSYS_REQ_SYMLINKAT) {
+    // payload: s64 newdirfd, u32 target_len, u32 link_len, target, link
+    if (require_len(len, 16) < 0) return -1;
+    int64_t newdirfd = rsys_get_s64(p + 0);
+    uint32_t target_len = rsys_get_u32(p + 8);
+    uint32_t link_len = rsys_get_u32(p + 12);
+    if (require_blob(len, 16, target_len) < 0) return -1;
+    if (require_blob(len, 16 + target_len, link_len) < 0) return -1;
+    const char *target = (const char *)(p + 16);
+    const char *linkp = (const char *)(p + 16 + target_len);
+    if (target_len == 0 || link_len == 0 || target[target_len - 1] != '\0' || linkp[link_len - 1] != '\0') {
+      errno = EPROTO;
+      return -1;
+    }
+    int err;
+    int64_t r = do_syscall_ret(__NR_symlinkat, (long)target, (long)newdirfd, (long)linkp, 0, 0, 0, &err);
+    vlog("[rsysd] symlinkat(%s, %ld, %s) -> %" PRId64 " errno=%d\n", target, (long)newdirfd, linkp, r, err);
+    rsys_resp_set(&resp, r, err, 0);
+    return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
+  }
+
+  if (type == RSYS_REQ_LINKAT) {
+    // payload: s64 olddirfd, s64 newdirfd, s64 flags, u32 old_len, u32 new_len, old, new
+    if (require_len(len, 32) < 0) return -1;
+    int64_t olddirfd = rsys_get_s64(p + 0);
+    int64_t newdirfd = rsys_get_s64(p + 8);
+    int64_t flags = rsys_get_s64(p + 16);
+    uint32_t old_len = rsys_get_u32(p + 24);
+    uint32_t new_len = rsys_get_u32(p + 28);
+    if (require_blob(len, 32, old_len) < 0) return -1;
+    if (require_blob(len, 32 + old_len, new_len) < 0) return -1;
+    const char *oldp = (const char *)(p + 32);
+    const char *newp = (const char *)(p + 32 + old_len);
+    if (old_len == 0 || new_len == 0 || oldp[old_len - 1] != '\0' || newp[new_len - 1] != '\0') {
+      errno = EPROTO;
+      return -1;
+    }
+    int err;
+    int64_t r = do_syscall_ret(__NR_linkat, (long)olddirfd, (long)oldp, (long)newdirfd, (long)newp, (long)flags, 0, &err);
+    vlog("[rsysd] linkat(%ld, %s, %ld, %s, flags=0x%lx) -> %" PRId64 " errno=%d\n", (long)olddirfd, oldp, (long)newdirfd,
+         newp, (long)flags, r, err);
+    rsys_resp_set(&resp, r, err, 0);
+    return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
+  }
+
+  if (type == RSYS_REQ_FCHMODAT || type == RSYS_REQ_FCHOWNAT || type == RSYS_REQ_FACCESSAT) {
+    // payload: s64 dirfd, s64 a, s64 b, s64 flags, u32 path_len, path
+    if (require_len(len, 36) < 0) return -1;
+    int64_t dirfd = rsys_get_s64(p + 0);
+    int64_t a = rsys_get_s64(p + 8);
+    int64_t b = rsys_get_s64(p + 16);
+    int64_t flags = rsys_get_s64(p + 24);
+    uint32_t path_len = rsys_get_u32(p + 32);
+    if (require_blob(len, 36, path_len) < 0) return -1;
+    const char *path = (const char *)(p + 36);
+    if (path_len == 0 || path[path_len - 1] != '\0') {
+      errno = EPROTO;
+      return -1;
+    }
+    int err;
+    int64_t r;
+    if (type == RSYS_REQ_FCHMODAT) {
+#ifdef __NR_fchmodat2
+      if (flags != 0) r = do_syscall_ret(__NR_fchmodat2, (long)dirfd, (long)path, (long)a, (long)flags, 0, 0, &err);
+      else
+#endif
+        r = do_syscall_ret(__NR_fchmodat, (long)dirfd, (long)path, (long)a, 0, 0, 0, &err);
+    } else if (type == RSYS_REQ_FCHOWNAT) {
+      r = do_syscall_ret(__NR_fchownat, (long)dirfd, (long)path, (long)a, (long)b, (long)flags, 0, &err);
+    } else {
+#ifdef __NR_faccessat2
+      if (flags != 0) r = do_syscall_ret(__NR_faccessat2, (long)dirfd, (long)path, (long)a, (long)flags, 0, 0, &err);
+      else
+#endif
+        r = do_syscall_ret(__NR_faccessat, (long)dirfd, (long)path, (long)a, 0, 0, 0, &err);
+    }
+    vlog("[rsysd] at-op type=%u dirfd=%ld path=%s -> %" PRId64 " errno=%d\n", type, (long)dirfd, path, r, err);
+    rsys_resp_set(&resp, r, err, 0);
+    return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
+  }
+
+  if (type == RSYS_REQ_TRUNCATE) {
+    // payload: s64 length, u32 path_len, path
+    if (require_len(len, 12) < 0) return -1;
+    int64_t length = rsys_get_s64(p + 0);
+    uint32_t path_len = rsys_get_u32(p + 8);
+    if (require_blob(len, 12, path_len) < 0) return -1;
+    const char *path = (const char *)(p + 12);
+    if (path_len == 0 || path[path_len - 1] != '\0') {
+      errno = EPROTO;
+      return -1;
+    }
+    int err;
+    int64_t r = do_syscall_ret(__NR_truncate, (long)path, (long)length, 0, 0, 0, 0, &err);
+    vlog("[rsysd] truncate(%s, %" PRId64 ") -> %" PRId64 " errno=%d\n", path, length, r, err);
     rsys_resp_set(&resp, r, err, 0);
     return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
   }

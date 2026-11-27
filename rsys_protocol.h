@@ -16,6 +16,11 @@
 #define RSYS_MAGIC 0x52535953u // 'RSYS'
 #define RSYS_VERSION 1u
 
+// Upper bound on a single protocol frame (header + payload). Individual ops are
+// further capped well below this; this is a last-resort guard so a misbehaving
+// peer cannot force a multi-gigabyte allocation.
+#define RSYS_MAX_FRAME (8u * 1024u * 1024u)
+
 enum rsys_msg_type {
   RSYS_REQ_OPENAT = 1,
   RSYS_REQ_CLOSE = 2,
@@ -34,6 +39,17 @@ enum rsys_msg_type {
   RSYS_REQ_MKDIRAT = 15,
   RSYS_REQ_RENAMEAT2 = 16,
   RSYS_REQ_UTIMENSAT = 17,
+  RSYS_REQ_FTRUNCATE = 18,
+  RSYS_REQ_FSYNC = 19,
+  RSYS_REQ_FDATASYNC = 20,
+  RSYS_REQ_FCHMOD = 21,
+  RSYS_REQ_FCHOWN = 22,
+  RSYS_REQ_SYMLINKAT = 23,
+  RSYS_REQ_LINKAT = 24,
+  RSYS_REQ_FCHMODAT = 25,
+  RSYS_REQ_FCHOWNAT = 26,
+  RSYS_REQ_TRUNCATE = 27,
+  RSYS_REQ_FACCESSAT = 28,
 
   // Network / socket / readiness syscalls
   RSYS_REQ_SOCKET = 100,
@@ -73,6 +89,9 @@ enum rsys_msg_type {
 
   // Remote identity (pid/tid/ppid/etc) for /proc coherence
   RSYS_REQ_GETIDS = 143,
+
+  // Query the server's current working directory
+  RSYS_REQ_GETCWD = 144,
 };
 
 struct rsys_hdr {

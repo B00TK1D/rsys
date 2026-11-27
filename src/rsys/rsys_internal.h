@@ -19,6 +19,7 @@
 extern int g_verbose;
 extern int g_read_only;
 extern int g_interactive_tty;
+extern int g_conn_dead;
 
 void die(const char *msg);
 void vlog(const char *fmt, ...);
@@ -169,6 +170,7 @@ struct epoll_watch {
 };
 struct epoll_state {
   int epfd_local;
+  int has_local; // at least one locally-backed fd was registered
   struct epoll_watch *w;
   size_t n;
   size_t cap;

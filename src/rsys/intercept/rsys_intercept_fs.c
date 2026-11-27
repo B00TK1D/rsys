@@ -7,12 +7,91 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ptrace.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <time.h>
 
-#include <sys/eventfd.h>
+// Prepare a tracee path argument for remote forwarding.
+// Returns:
+//   0 -> `out` holds a remote-absolute path (safe to forward)
+//   1 -> handle this syscall locally (mount-remapped, local cwd, or unreadable)
+static int rsys_fs_prepare_path(struct rsys_intercept_ctx *ctx, int dirfd_local, uintptr_t addr, uintptr_t *reg_ptr,
+                                char *out, size_t out_sz) {
+  if (rsys_maybe_remap_path(ctx, addr, reg_ptr)) {
+    if (ptrace(PTRACE_SETREGS, ctx->pid, 0, ctx->regs) < 0) die("PTRACE_SETREGS");
+    return 1;
+  }
+  if (rsys_read_cstring(ctx->pid, addr, out, out_sz) < 0) return 1;
+  // Only cwd-based (AT_FDCWD) relative paths are resolved against the tracked
+  // remote cwd. With an explicit dirfd the kernel resolves against the fd, so
+  // the path must stay relative and the remote dirfd must be forwarded.
+  if (dirfd_local == AT_FDCWD) {
+    if (out[0] != '/' && ctx->cwd_is_local && *ctx->cwd_is_local) return 1;
+    maybe_make_remote_abs_path(out, out_sz, ctx->cwd_is_local, ctx->cwd_remote_known, ctx->cwd_remote);
+  }
+  rsys_rewrite_proc_self_path(ctx, out, out_sz);
+  if (!should_remote_path(out)) return 1;
+  return 0;
+}
+
+static int rsys_fs_map_dirfd(struct rsys_intercept_ctx *ctx, int dirfd_local) {
+  if (dirfd_local == AT_FDCWD) return AT_FDCWD;
+  return rsys_map_fd(ctx, dirfd_local);
+}
+
+// Shared "simple at-op" (fchmodat/fchownat/faccessat) that carries a path and
+// three scalar arguments.
+static int rsys_fs_simple_atop(struct rsys_intercept_ctx *ctx, long nr, int dirfd_local, uintptr_t path_addr,
+                               uintptr_t *path_reg, int64_t a, int64_t b, int64_t flags, uint16_t mtype, int mutates) {
+  pid_t pid = ctx->pid;
+  struct user_regs_struct *regs = ctx->regs;
+  struct pending_sys *pend = ctx->pend;
+
+  char path[4096];
+  int prep = rsys_fs_prepare_path(ctx, dirfd_local, path_addr, path_reg, path, sizeof(path));
+  if (prep != 0) return 0;
+
+  int dirfd_remote = rsys_fs_map_dirfd(ctx, dirfd_local);
+  if (dirfd_local != AT_FDCWD && dirfd_remote < 0) return 0;
+
+  if (mutates && g_read_only) return rsys_deny_syscall(ctx, nr, EPERM);
+
+  uint32_t path_len = (uint32_t)strlen(path) + 1;
+  uint32_t req_len = 36 + path_len;
+  uint8_t *req = (uint8_t *)malloc(req_len);
+  if (!req) die("malloc");
+  rsys_put_s64(req + 0, (int64_t)dirfd_remote);
+  rsys_put_s64(req + 8, a);
+  rsys_put_s64(req + 16, b);
+  rsys_put_s64(req + 24, flags);
+  rsys_put_u32(req + 32, path_len);
+  memcpy(req + 36, path, path_len);
+
+  struct rsys_resp resp;
+  uint8_t *data = NULL;
+  uint32_t data_len = 0;
+  if (rsys_call(ctx->sock, mtype, req, req_len, &resp, &data, &data_len) < 0) {
+    free(req);
+    return 0;
+  }
+  free(req);
+  free(data);
+
+  int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+  vlog("[rsys] at-op nr=%ld path=%s -> rax=%" PRId64 "\n", nr, path, rax);
+
+  regs->orig_rax = __NR_getpid;
+  if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+  pending_clear(pend);
+  pend->active = 1;
+  pend->nr = nr;
+  pend->set_rax = rax;
+  return 1;
+}
+
 int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
   pid_t pid = ctx->pid;
   struct user_regs_struct *regs = ctx->regs;
@@ -122,6 +201,50 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
     return 1;
   }
 
+  // getcwd(buf, size): report the tracked remote working directory.
+  if (nr == __NR_getcwd) {
+    uintptr_t buf_addr = (uintptr_t)regs->rdi;
+    size_t size = (size_t)regs->rsi;
+    // Odd/unsupported cases (or local cwd mode) fall back to the kernel.
+    if (!buf_addr || size == 0) return 0;
+    if (cwd_is_local && *cwd_is_local) return 0;
+    if (!cwd_remote_known || !*cwd_remote_known || !cwd_remote || cwd_remote[0] != '/') {
+      // The tracked cwd can be unknown (e.g. after fchdir); ask the server.
+      struct rsys_resp resp;
+      uint8_t *data = NULL;
+      uint32_t dlen = 0;
+      if (rsys_call(sock, RSYS_REQ_GETCWD, NULL, 0, &resp, &data, &dlen) == 0 &&
+          rsys_resp_raw_ret(&resp) == 0 && rsys_resp_err_no(&resp) == 0 && data && dlen > 0) {
+        size_t n = strnlen((const char *)data, dlen);
+        if (n > 0 && data[0] == '/' && n < cwd_remote_sz) {
+          memcpy(cwd_remote, data, n);
+          cwd_remote[n] = '\0';
+          if (cwd_remote_known) *cwd_remote_known = 1;
+        }
+      }
+      free(data);
+      if (!cwd_remote_known || !*cwd_remote_known || cwd_remote[0] != '/') return 0;
+    }
+
+    size_t n = strlen(cwd_remote) + 1;
+    int64_t rax = (n > size) ? -(int64_t)ERANGE : (int64_t)n;
+    vlog("[rsys] getcwd(size=%zu) -> %s\n", size, (n > size) ? "<ERANGE>" : cwd_remote);
+
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+    if (n <= size) {
+      uint8_t *b = (uint8_t *)malloc(n);
+      if (!b) die("malloc");
+      memcpy(b, cwd_remote, n);
+      (void)pending_add_out(pend, buf_addr, b, (uint32_t)n);
+    }
+    return 1;
+  }
+
   // openat(dirfd, pathname, flags, mode)
   if (nr == __NR_openat) {
     int dirfd_local = (int)regs->rdi;
@@ -148,8 +271,9 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
       }
     }
 
-    if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0; // local relative
-    maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0; // local relative
+    if (dirfd_local == AT_FDCWD)
+      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
     rsys_rewrite_proc_self_path(ctx, path, sizeof(path));
     if (!should_remote_path(path)) return 0;                       // local absolute by policy
 
@@ -254,8 +378,9 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
       }
     }
 
-    if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
+    if (dirfd_local == AT_FDCWD)
+      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
     rsys_rewrite_proc_self_path(ctx, path, sizeof(path));
     if (!should_remote_path(path)) return 0;
 
@@ -285,6 +410,7 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
 
     int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
 
+    if (data_len > (uint32_t)sizeof(struct stat)) data_len = (uint32_t)sizeof(struct stat);
     vlog("[rsys] newfstatat -> rax=%" PRId64 " copy_bytes=%u\n", rax, data_len);
 
     regs->orig_rax = __NR_getpid;
@@ -318,6 +444,7 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
 
     int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
 
+    if (data_len > (uint32_t)sizeof(struct stat)) data_len = (uint32_t)sizeof(struct stat);
     vlog("[rsys] fstat -> rax=%" PRId64 " copy_bytes=%u\n", rax, data_len);
 
     regs->orig_rax = __NR_getpid;
@@ -357,8 +484,9 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
       }
     }
 
-    if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
+    if (dirfd_local == AT_FDCWD)
+      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
     rsys_rewrite_proc_self_path(ctx, path, sizeof(path));
     if (!should_remote_path(path)) return 0;
 
@@ -389,6 +517,7 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
 
     int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
 
+    if (data_len > (uint32_t)sizeof(struct statx)) data_len = (uint32_t)sizeof(struct statx);
     vlog("[rsys] statx -> rax=%" PRId64 " copy_bytes=%u\n", rax, data_len);
 
     regs->orig_rax = __NR_getpid;
@@ -424,6 +553,8 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
 
     int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
 
+    if ((uint64_t)data_len > (uint64_t)count) data_len = (uint32_t)count;
+    if (rax > 0 && (uint64_t)rax > (uint64_t)count) rax = (int64_t)count;
     vlog("[rsys] getdents64 -> rax=%" PRId64 " copy_bytes=%u\n", rax, data_len);
 
     regs->orig_rax = __NR_getpid;
@@ -525,8 +656,9 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
       }
     }
 
-    if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
+    if (dirfd_local == AT_FDCWD)
+      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
     rsys_rewrite_proc_self_path(ctx, path, sizeof(path));
     if (!should_remote_path(path)) return 0;
 
@@ -556,6 +688,8 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
 
     int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
 
+    if ((uint64_t)data_len > (uint64_t)bufsz) data_len = (uint32_t)bufsz;
+    if (rax > 0 && (uint64_t)rax > (uint64_t)bufsz) rax = (int64_t)bufsz;
     vlog("[rsys] readlinkat -> rax=%" PRId64 " copy_bytes=%u\n", rax, data_len);
 
     regs->orig_rax = __NR_getpid;
@@ -570,20 +704,24 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
   }
 
   // unlinkat(dirfd, pathname, flags)
-  if (nr == __NR_unlinkat) {
-    int dirfd_local = (int)regs->rdi;
-    uintptr_t path_addr = (uintptr_t)regs->rsi;
-    int flags = (int)regs->rdx;
+  if (nr == __NR_unlinkat || nr == __NR_unlink || nr == __NR_rmdir) {
+    int plain_unlink = (nr == __NR_unlink);
+    int plain_rmdir = (nr == __NR_rmdir);
+    int dirfd_local = (plain_unlink || plain_rmdir) ? AT_FDCWD : (int)regs->rdi;
+    uintptr_t path_addr = (plain_unlink || plain_rmdir) ? (uintptr_t)regs->rdi : (uintptr_t)regs->rsi;
+    uintptr_t *path_reg = (plain_unlink || plain_rmdir) ? (uintptr_t *)&regs->rdi : (uintptr_t *)&regs->rsi;
+    int flags = plain_unlink ? 0 : (plain_rmdir ? AT_REMOVEDIR : (int)regs->rdx);
 
-    if (rsys_maybe_remap_path(ctx, path_addr, (uintptr_t *)&regs->rsi)) {
+    if (rsys_maybe_remap_path(ctx, path_addr, path_reg)) {
       if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
       return 0;
     }
 
     char path[4096];
     if (rsys_read_cstring(pid, path_addr, path, sizeof(path)) < 0) return 0;
-    if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
+    if (dirfd_local == AT_FDCWD)
+      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
     if (!should_remote_path(path)) return 0;
 
     vlog("[rsys] unlinkat(dirfd=%d, path=%s, flags=0x%x) -> remote\n", dirfd_local, path, flags);
@@ -628,21 +766,24 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
     return 1;
   }
 
-  // mkdirat(dirfd, pathname, mode)
-  if (nr == __NR_mkdirat) {
-    int dirfd_local = (int)regs->rdi;
-    uintptr_t path_addr = (uintptr_t)regs->rsi;
-    int mode = (int)regs->rdx;
+  // mkdirat(dirfd, pathname, mode) / mkdir(pathname, mode)
+  if (nr == __NR_mkdirat || nr == __NR_mkdir) {
+    int plain = (nr == __NR_mkdir);
+    int dirfd_local = plain ? AT_FDCWD : (int)regs->rdi;
+    uintptr_t path_addr = plain ? (uintptr_t)regs->rdi : (uintptr_t)regs->rsi;
+    uintptr_t *path_reg = plain ? (uintptr_t *)&regs->rdi : (uintptr_t *)&regs->rsi;
+    int mode = plain ? (int)regs->rsi : (int)regs->rdx;
 
-    if (rsys_maybe_remap_path(ctx, path_addr, (uintptr_t *)&regs->rsi)) {
+    if (rsys_maybe_remap_path(ctx, path_addr, path_reg)) {
       if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
       return 0;
     }
 
     char path[4096];
     if (rsys_read_cstring(pid, path_addr, path, sizeof(path)) < 0) return 0;
-    if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
+    if (dirfd_local == AT_FDCWD)
+      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
     if (!should_remote_path(path)) return 0;
 
     vlog("[rsys] mkdirat(dirfd=%d, path=%s, mode=0%o) -> remote\n", dirfd_local, path, mode);
@@ -708,9 +849,11 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
     if (rsys_read_cstring(pid, oldp_addr, oldp, sizeof(oldp)) < 0) return 0;
     if (rsys_read_cstring(pid, newp_addr, newp, sizeof(newp)) < 0) return 0;
 
-    if ((oldp[0] != '/' || newp[0] != '/') && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(oldp, sizeof(oldp), cwd_is_local, cwd_remote_known, cwd_remote);
-    maybe_make_remote_abs_path(newp, sizeof(newp), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (cwd_is_local && *cwd_is_local) {
+      if ((olddirfd_local == AT_FDCWD && oldp[0] != '/') || (newdirfd_local == AT_FDCWD && newp[0] != '/')) return 0;
+    }
+    if (olddirfd_local == AT_FDCWD) maybe_make_remote_abs_path(oldp, sizeof(oldp), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (newdirfd_local == AT_FDCWD) maybe_make_remote_abs_path(newp, sizeof(newp), cwd_is_local, cwd_remote_known, cwd_remote);
     rsys_rewrite_proc_self_path(ctx, oldp, sizeof(oldp));
     rsys_rewrite_proc_self_path(ctx, newp, sizeof(newp));
     if (!should_remote_path(oldp) && !should_remote_path(newp)) return 0;
@@ -784,9 +927,11 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
     if (rsys_read_cstring(pid, oldp_addr, oldp, sizeof(oldp)) < 0) return 0;
     if (rsys_read_cstring(pid, newp_addr, newp, sizeof(newp)) < 0) return 0;
 
-    if ((oldp[0] != '/' || newp[0] != '/') && cwd_is_local && *cwd_is_local) return 0;
-    maybe_make_remote_abs_path(oldp, sizeof(oldp), cwd_is_local, cwd_remote_known, cwd_remote);
-    maybe_make_remote_abs_path(newp, sizeof(newp), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (cwd_is_local && *cwd_is_local) {
+      if ((olddirfd_local == AT_FDCWD && oldp[0] != '/') || (newdirfd_local == AT_FDCWD && newp[0] != '/')) return 0;
+    }
+    if (olddirfd_local == AT_FDCWD) maybe_make_remote_abs_path(oldp, sizeof(oldp), cwd_is_local, cwd_remote_known, cwd_remote);
+    if (newdirfd_local == AT_FDCWD) maybe_make_remote_abs_path(newp, sizeof(newp), cwd_is_local, cwd_remote_known, cwd_remote);
     rsys_rewrite_proc_self_path(ctx, oldp, sizeof(oldp));
     rsys_rewrite_proc_self_path(ctx, newp, sizeof(newp));
     if (!should_remote_path(oldp) && !should_remote_path(newp)) return 0;
@@ -926,8 +1071,9 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
       if (dirfd_remote < 0) return 0;
     } else {
       if (rsys_read_cstring(pid, path_addr, path, sizeof(path)) < 0) return 0;
-      if (path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
-      maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
+      if (dirfd_local == AT_FDCWD && path[0] != '/' && cwd_is_local && *cwd_is_local) return 0;
+      if (dirfd_local == AT_FDCWD)
+        maybe_make_remote_abs_path(path, sizeof(path), cwd_is_local, cwd_remote_known, cwd_remote);
       if (!should_remote_path(path)) return 0;
       dirfd_remote = (dirfd_local == AT_FDCWD) ? AT_FDCWD : rsys_map_fd(ctx, dirfd_local);
       if (dirfd_local != AT_FDCWD && dirfd_remote < 0) return 0;
@@ -981,6 +1127,195 @@ int rsys_intercept_fs(struct rsys_intercept_ctx *ctx, long nr) {
     regs->orig_rax = __NR_getpid;
     if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
 
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+    return 1;
+  }
+
+#ifdef __NR_symlinkat
+  // symlinkat(target, newdirfd, linkpath) / symlink(target, linkpath)
+  if (nr == __NR_symlinkat || nr == __NR_symlink) {
+    int plain = (nr == __NR_symlink);
+    uintptr_t target_addr = (uintptr_t)regs->rdi;
+    int newdirfd_local = plain ? AT_FDCWD : (int)regs->rsi;
+    uintptr_t link_addr = plain ? (uintptr_t)regs->rsi : (uintptr_t)regs->rdx;
+    uintptr_t *link_reg = plain ? (uintptr_t *)&regs->rsi : (uintptr_t *)&regs->rdx;
+
+    char target[4096];
+    if (rsys_read_cstring(pid, target_addr, target, sizeof(target)) < 0) return 0;
+    char linkp[4096];
+    if (rsys_fs_prepare_path(ctx, newdirfd_local, link_addr, link_reg, linkp, sizeof(linkp)) != 0) return 0;
+
+    int newdirfd_remote = rsys_fs_map_dirfd(ctx, newdirfd_local);
+    if (newdirfd_local != AT_FDCWD && newdirfd_remote < 0) return 0;
+    if (g_read_only) return rsys_deny_syscall(ctx, nr, EPERM);
+
+    uint32_t target_len = (uint32_t)strlen(target) + 1;
+    uint32_t link_len = (uint32_t)strlen(linkp) + 1;
+    uint32_t req_len = 16 + target_len + link_len;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) die("malloc");
+    rsys_put_s64(req + 0, (int64_t)newdirfd_remote);
+    rsys_put_u32(req + 8, target_len);
+    rsys_put_u32(req + 12, link_len);
+    memcpy(req + 16, target, target_len);
+    memcpy(req + 16 + target_len, linkp, link_len);
+
+    vlog("[rsys] symlinkat(target=%s, link=%s) -> remote\n", target, linkp);
+
+    struct rsys_resp resp;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    if (rsys_call(sock, RSYS_REQ_SYMLINKAT, req, req_len, &resp, &data, &data_len) < 0) {
+      free(req);
+      return 0;
+    }
+    free(req);
+    free(data);
+
+    int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+    return 1;
+  }
+#endif
+
+#ifdef __NR_linkat
+  // linkat(olddirfd, oldpath, newdirfd, newpath, flags) / link(oldpath, newpath)
+  if (nr == __NR_linkat || nr == __NR_link) {
+    int plain = (nr == __NR_link);
+    int olddirfd_local = plain ? AT_FDCWD : (int)regs->rdi;
+    uintptr_t old_addr = plain ? (uintptr_t)regs->rdi : (uintptr_t)regs->rsi;
+    uintptr_t *old_reg = plain ? (uintptr_t *)&regs->rdi : (uintptr_t *)&regs->rsi;
+    int newdirfd_local = plain ? AT_FDCWD : (int)regs->rdx;
+    uintptr_t new_addr = plain ? (uintptr_t)regs->rsi : (uintptr_t)regs->r10;
+    uintptr_t *new_reg = plain ? (uintptr_t *)&regs->rsi : (uintptr_t *)&regs->r10;
+    int64_t flags = plain ? 0 : (int64_t)regs->r8;
+
+    char oldp[4096];
+    char newp[4096];
+    if (rsys_fs_prepare_path(ctx, olddirfd_local, old_addr, old_reg, oldp, sizeof(oldp)) != 0) return 0;
+    if (rsys_fs_prepare_path(ctx, newdirfd_local, new_addr, new_reg, newp, sizeof(newp)) != 0) return 0;
+
+    int olddirfd_remote = rsys_fs_map_dirfd(ctx, olddirfd_local);
+    int newdirfd_remote = rsys_fs_map_dirfd(ctx, newdirfd_local);
+    if ((olddirfd_local != AT_FDCWD && olddirfd_remote < 0) || (newdirfd_local != AT_FDCWD && newdirfd_remote < 0)) return 0;
+    if (g_read_only) return rsys_deny_syscall(ctx, nr, EPERM);
+
+    uint32_t old_len = (uint32_t)strlen(oldp) + 1;
+    uint32_t new_len = (uint32_t)strlen(newp) + 1;
+    uint32_t req_len = 32 + old_len + new_len;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) die("malloc");
+    rsys_put_s64(req + 0, (int64_t)olddirfd_remote);
+    rsys_put_s64(req + 8, (int64_t)newdirfd_remote);
+    rsys_put_s64(req + 16, flags);
+    rsys_put_u32(req + 24, old_len);
+    rsys_put_u32(req + 28, new_len);
+    memcpy(req + 32, oldp, old_len);
+    memcpy(req + 32 + old_len, newp, new_len);
+
+    vlog("[rsys] linkat(old=%s, new=%s) -> remote\n", oldp, newp);
+
+    struct rsys_resp resp;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    if (rsys_call(sock, RSYS_REQ_LINKAT, req, req_len, &resp, &data, &data_len) < 0) {
+      free(req);
+      return 0;
+    }
+    free(req);
+    free(data);
+
+    int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
+    pending_clear(pend);
+    pend->active = 1;
+    pend->nr = nr;
+    pend->set_rax = rax;
+    return 1;
+  }
+#endif
+
+  // chmod(path, mode) / chown(path, owner, group)
+  if (nr == __NR_chmod) {
+    return rsys_fs_simple_atop(ctx, nr, AT_FDCWD, (uintptr_t)regs->rdi, (uintptr_t *)&regs->rdi, (int64_t)regs->rsi, 0, 0,
+                               RSYS_REQ_FCHMODAT, 1);
+  }
+  if (nr == __NR_chown) {
+    return rsys_fs_simple_atop(ctx, nr, AT_FDCWD, (uintptr_t)regs->rdi, (uintptr_t *)&regs->rdi, (int64_t)regs->rsi,
+                               (int64_t)regs->rdx, 0, RSYS_REQ_FCHOWNAT, 1);
+  }
+
+  // fchmodat(dirfd, path, mode[, flags])
+  if (nr == __NR_fchmodat) {
+    return rsys_fs_simple_atop(ctx, nr, (int)regs->rdi, (uintptr_t)regs->rsi, (uintptr_t *)&regs->rsi, (int64_t)regs->rdx, 0,
+                               0, RSYS_REQ_FCHMODAT, 1);
+  }
+#ifdef __NR_fchmodat2
+  if (nr == __NR_fchmodat2) {
+    return rsys_fs_simple_atop(ctx, nr, (int)regs->rdi, (uintptr_t)regs->rsi, (uintptr_t *)&regs->rsi, (int64_t)regs->rdx, 0,
+                               (int64_t)regs->r10, RSYS_REQ_FCHMODAT, 1);
+  }
+#endif
+
+  // fchownat(dirfd, path, owner, group, flags)
+  if (nr == __NR_fchownat) {
+    return rsys_fs_simple_atop(ctx, nr, (int)regs->rdi, (uintptr_t)regs->rsi, (uintptr_t *)&regs->rsi, (int64_t)regs->rdx,
+                               (int64_t)regs->r10, (int64_t)regs->r8, RSYS_REQ_FCHOWNAT, 1);
+  }
+
+  // faccessat(dirfd, path, mode[, flags])
+  if (nr == __NR_faccessat) {
+    return rsys_fs_simple_atop(ctx, nr, (int)regs->rdi, (uintptr_t)regs->rsi, (uintptr_t *)&regs->rsi, (int64_t)regs->rdx, 0,
+                               0, RSYS_REQ_FACCESSAT, 0);
+  }
+#ifdef __NR_faccessat2
+  if (nr == __NR_faccessat2) {
+    return rsys_fs_simple_atop(ctx, nr, (int)regs->rdi, (uintptr_t)regs->rsi, (uintptr_t *)&regs->rsi, (int64_t)regs->rdx, 0,
+                               (int64_t)regs->r10, RSYS_REQ_FACCESSAT, 0);
+  }
+#endif
+
+  // truncate(path, length)
+  if (nr == __NR_truncate) {
+    uintptr_t path_addr = (uintptr_t)regs->rdi;
+    int64_t length = (int64_t)regs->rsi;
+
+    char path[4096];
+    if (rsys_fs_prepare_path(ctx, AT_FDCWD, path_addr, (uintptr_t *)&regs->rdi, path, sizeof(path)) != 0) return 0;
+    if (g_read_only) return rsys_deny_syscall(ctx, nr, EPERM);
+
+    uint32_t path_len = (uint32_t)strlen(path) + 1;
+    uint32_t req_len = 12 + path_len;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) die("malloc");
+    rsys_put_s64(req + 0, length);
+    rsys_put_u32(req + 8, path_len);
+    memcpy(req + 12, path, path_len);
+
+    vlog("[rsys] truncate(path=%s, len=%" PRId64 ") -> remote\n", path, length);
+
+    struct rsys_resp resp;
+    uint8_t *data = NULL;
+    uint32_t data_len = 0;
+    if (rsys_call(sock, RSYS_REQ_TRUNCATE, req, req_len, &resp, &data, &data_len) < 0) {
+      free(req);
+      return 0;
+    }
+    free(req);
+    free(data);
+
+    int64_t rax = raw_sys_ret(rsys_resp_raw_ret(&resp), rsys_resp_err_no(&resp));
+    regs->orig_rax = __NR_getpid;
+    if (ptrace(PTRACE_SETREGS, pid, 0, regs) < 0) die("PTRACE_SETREGS");
     pending_clear(pend);
     pend->active = 1;
     pend->nr = nr;

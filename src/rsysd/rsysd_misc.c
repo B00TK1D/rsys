@@ -83,6 +83,27 @@ int rsysd_handle_misc(int cfd, uint16_t type, const uint8_t *p, uint32_t len) {
     return (rc < 0) ? -1 : 1;
   }
 
+  if (type == RSYS_REQ_GETCWD) {
+    if (require_len(len, 0) < 0) return -1;
+    char buf[4096];
+    int err = 0;
+    if (getcwd(buf, sizeof(buf)) == NULL) {
+      err = errno;
+      rsys_resp_set(&resp, -1, err, 0);
+      return (rsys_send_msg(cfd, type, &resp, sizeof(resp)) < 0) ? -1 : 1;
+    }
+    uint32_t dlen = (uint32_t)strlen(buf) + 1;
+    uint32_t out_len = (uint32_t)sizeof(resp) + dlen;
+    uint8_t *out = (uint8_t *)malloc(out_len);
+    if (!out) die("malloc");
+    rsys_resp_set(&resp, 0, 0, dlen);
+    memcpy(out, &resp, sizeof(resp));
+    memcpy(out + sizeof(resp), buf, dlen);
+    int rc = rsys_send_msg(cfd, type, out, out_len);
+    free(out);
+    return (rc < 0) ? -1 : 1;
+  }
+
   if (type == RSYS_REQ_GETIDS) {
     if (require_len(len, 0) < 0) return -1;
     pid_t pid = getpid();

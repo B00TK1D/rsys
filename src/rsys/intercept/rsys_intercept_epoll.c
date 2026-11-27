@@ -86,7 +86,9 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
 
     int fd_remote = rsys_map_fd(ctx, fd_local);
     if (fd_remote < 0) {
-      // Local fd; let the kernel manage it in the tracee.
+      // Local fd; let the kernel manage it in the tracee. Remember that this
+      // epoll mixes local fds so waits must multiplex local + remote readiness.
+      es->has_local = 1;
       return 0;
     }
 
@@ -128,22 +130,32 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
       struct epoll_event out[4096];
       int out_n = 0;
 
+      int any_local = es->has_local;
       int timeout_infinite = (timeout < 0);
       int64_t remaining_ms = timeout_infinite ? -1 : (int64_t)timeout;
-      int64_t slice_ms = 50;
-      if (!timeout_infinite && remaining_ms < slice_ms) slice_ms = remaining_ms;
-      if (timeout == 0) slice_ms = 0;
+      int64_t slice_ms;
+      if (!any_local) {
+        slice_ms = timeout_infinite ? -1 : remaining_ms;
+      } else {
+        slice_ms = 50;
+        if (!timeout_infinite && remaining_ms < slice_ms) slice_ms = remaining_ms;
+        if (timeout == 0) slice_ms = 0;
+      }
 
       for (;;) {
         // Local events: duplicate epfd into tracer and do epoll_wait(0).
-        int pidfd = rsys_pidfd_open_self(ctx);
-        if (pidfd >= 0) {
-          int epfd_dup = rsys_pidfd_getfd(pidfd, epfd_local);
-          close(pidfd);
-          if (epfd_dup >= 0) {
-            int nloc = epoll_wait(epfd_dup, out, maxevents, 0);
-            close(epfd_dup);
-            if (nloc > 0) out_n = nloc;
+        // Only needed when the epoll actually has locally-backed fds; otherwise
+        // a single (possibly blocking) remote poll is both correct and faster.
+        if (any_local) {
+          int pidfd = rsys_pidfd_open_self(ctx);
+          if (pidfd >= 0) {
+            int epfd_dup = rsys_pidfd_getfd(pidfd, epfd_local);
+            close(pidfd);
+            if (epfd_dup >= 0) {
+              int nloc = epoll_wait(epfd_dup, out, maxevents, 0);
+              close(epfd_dup);
+              if (nloc > 0) out_n = nloc;
+            }
           }
         }
 
@@ -154,11 +166,13 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
           uint8_t *req = (uint8_t *)malloc(req_len);
           if (!req) die("malloc");
           rsys_put_u32(req + 0, (uint32_t)nw);
-          rsys_put_u32(req + 4, 1u); // has timeout
+          uint32_t req_has_tmo = (!timeout_infinite || any_local) ? 1u : 0u;
+          int64_t use_ms = req_has_tmo ? (slice_ms >= 0 ? slice_ms : 0) : 0;
+          rsys_put_u32(req + 4, req_has_tmo);
           rsys_put_u32(req + 8, 0u); // no sigmask
           rsys_put_u32(req + 12, 0u);
-          rsys_put_s64(req + 16, (int64_t)(slice_ms / 1000));
-          rsys_put_s64(req + 24, (int64_t)((slice_ms % 1000) * 1000000LL));
+          rsys_put_s64(req + 16, (int64_t)(use_ms / 1000));
+          rsys_put_s64(req + 24, (int64_t)((use_ms % 1000) * 1000000LL));
           uint32_t off = 32;
           for (uint32_t i = 0; i < (uint32_t)nw; i++) {
             rsys_put_s64(req + off + 0, (int64_t)es->w[i].remote_fd);
@@ -189,7 +203,7 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
           free(data);
         }
 
-        if (out_n > 0 || timeout == 0) break;
+        if (out_n > 0 || timeout == 0 || !any_local) break;
         if (!timeout_infinite) {
           remaining_ms -= slice_ms;
           if (remaining_ms <= 0) break;
@@ -273,22 +287,32 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
       struct epoll_event out[4096];
       int out_n = 0;
 
+      int any_local = es->has_local;
       int timeout_infinite = (timeout < 0);
       int64_t remaining_ms = timeout_infinite ? -1 : (int64_t)timeout;
-      int64_t slice_ms = 50;
-      if (!timeout_infinite && remaining_ms < slice_ms) slice_ms = remaining_ms;
-      if (timeout == 0) slice_ms = 0;
+      int64_t slice_ms;
+      if (!any_local) {
+        slice_ms = timeout_infinite ? -1 : remaining_ms;
+      } else {
+        slice_ms = 50;
+        if (!timeout_infinite && remaining_ms < slice_ms) slice_ms = remaining_ms;
+        if (timeout == 0) slice_ms = 0;
+      }
 
       for (;;) {
         // Local events: duplicate epfd into tracer and do epoll_wait(0).
-        int pidfd = rsys_pidfd_open_self(ctx);
-        if (pidfd >= 0) {
-          int epfd_dup = rsys_pidfd_getfd(pidfd, epfd_local);
-          close(pidfd);
-          if (epfd_dup >= 0) {
-            int nloc = epoll_wait(epfd_dup, out, maxevents, 0);
-            close(epfd_dup);
-            if (nloc > 0) out_n = nloc;
+        // Only needed when the epoll actually has locally-backed fds; otherwise
+        // a single (possibly blocking) remote poll is both correct and faster.
+        if (any_local) {
+          int pidfd = rsys_pidfd_open_self(ctx);
+          if (pidfd >= 0) {
+            int epfd_dup = rsys_pidfd_getfd(pidfd, epfd_local);
+            close(pidfd);
+            if (epfd_dup >= 0) {
+              int nloc = epoll_wait(epfd_dup, out, maxevents, 0);
+              close(epfd_dup);
+              if (nloc > 0) out_n = nloc;
+            }
           }
         }
 
@@ -299,11 +323,13 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
           uint8_t *req = (uint8_t *)malloc(req_len);
           if (!req) die("malloc");
           rsys_put_u32(req + 0, (uint32_t)nw);
-          rsys_put_u32(req + 4, 1u); // has timeout
+          uint32_t req_has_tmo = (!timeout_infinite || any_local) ? 1u : 0u;
+          int64_t use_ms = req_has_tmo ? (slice_ms >= 0 ? slice_ms : 0) : 0;
+          rsys_put_u32(req + 4, req_has_tmo);
           rsys_put_u32(req + 8, 0u); // no sigmask (best-effort)
           rsys_put_u32(req + 12, 0u);
-          rsys_put_s64(req + 16, (int64_t)(slice_ms / 1000));
-          rsys_put_s64(req + 24, (int64_t)((slice_ms % 1000) * 1000000LL));
+          rsys_put_s64(req + 16, (int64_t)(use_ms / 1000));
+          rsys_put_s64(req + 24, (int64_t)((use_ms % 1000) * 1000000LL));
           uint32_t off = 32;
           for (uint32_t i = 0; i < (uint32_t)nw; i++) {
             rsys_put_s64(req + off + 0, (int64_t)es->w[i].remote_fd);
@@ -334,7 +360,7 @@ int rsys_intercept_epoll(struct rsys_intercept_ctx *ctx, long nr) {
           free(data);
         }
 
-        if (out_n > 0 || timeout == 0) break;
+        if (out_n > 0 || timeout == 0 || !any_local) break;
         if (!timeout_infinite) {
           remaining_ms -= slice_ms;
           if (remaining_ms <= 0) break;

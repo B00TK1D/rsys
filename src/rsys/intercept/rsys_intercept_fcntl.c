@@ -127,15 +127,20 @@ int rsys_intercept_fcntl(struct rsys_intercept_ctx *ctx, long nr) {
       int flags = (int)regs->rdx;
       vlog("[rsys] dup3(oldfd=%d -> remote_fd=%d, newfd=%d, flags=0x%x)\n", oldfd, rfd, newfd, flags);
     }
-    if (rfd < 0) return 0;
-
     if (nr == __NR_dup2 || nr == __NR_dup3) {
       int newfd = (int)regs->rsi;
       if (newfd != oldfd) {
-        // dup2/dup3 implicitly close newfd if open. Remove any existing mapping(s).
+        // dup2/dup3 implicitly close newfd if it is open, even when the source
+        // fd is local. Always drop any existing mapping so a later local fd
+        // reused at this number cannot pick up a stale remote fd (this is how
+        // shells restore stdio after a redirection: dup2(local_saved, 1)).
         fdmap_remove_all_local_and_close(fm, rrefs, sock, newfd);
+        if (ctx->local_base && newfd >= 0 && (size_t)newfd < ctx->local_base_n) ctx->local_base[newfd] = -1;
+        if (ctx->portfw_fd && newfd >= 0 && (size_t)newfd < ctx->portfw_fd_n) ctx->portfw_fd[newfd] = 0;
       }
     }
+
+    if (rfd < 0) return 0; // local source: let kernel duplicate it
 
     pending_clear(pend);
     pend->active = 1;

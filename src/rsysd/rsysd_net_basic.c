@@ -122,7 +122,8 @@ int rsysd_handle_net_basic(int cfd, uint16_t type, const uint8_t *p, uint32_t le
     int64_t flags = rsys_get_s64(p + 8);
     uint32_t dlen = rsys_get_u32(p + 16);
     uint32_t alen = rsys_get_u32(p + 20);
-    if (require_blob(len, 24, dlen + alen) < 0) return -1;
+    if (require_blob(len, 24, dlen) < 0) return -1;
+    if (require_blob(len, 24 + dlen, alen) < 0) return -1;
     const uint8_t *data = p + 24;
     const void *addr = (alen ? (const void *)(p + 24 + dlen) : NULL);
 
